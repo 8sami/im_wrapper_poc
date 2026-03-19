@@ -5,9 +5,8 @@ from rest_framework.routers import DefaultRouter, SimpleRouter
 
 from im_wrapper_poc.api.viewsets import BaseViewSet
 from im_wrapper_poc.webhooks.whatsapp import (
-    whatsapp_webhook_receive,
+    whatsapp_webhook,
     whatsapp_webhook_status,
-    whatsapp_webhook_verify,
 )
 
 
@@ -34,8 +33,7 @@ urlpatterns = [
     path("health", health_check, name="health"),
     path("hello", hello_endpoint, name="hello"),
 
-    # WhatsApp webhook endpoints
-    path("whatsapp/webhook", whatsapp_webhook_receive, name="whatsapp-webhook"),
-    path("whatsapp/verify", whatsapp_webhook_verify, name="whatsapp-verify"),
+    # WhatsApp webhook — single endpoint handles both GET (verify) and POST (messages)
+    path("whatsapp/webhook", whatsapp_webhook, name="whatsapp-webhook"),
     path("whatsapp/status", whatsapp_webhook_status, name="whatsapp-status"),
 ] + router.urls

@@ -2,10 +2,15 @@
 WhatsApp Webhook Handler for IM Wrapper Plugin.
 
 Handles incoming WhatsApp webhook events:
-- Verification (GET requests during webhook setup)
-- Incoming messages (POST requests)
+- GET: Verification handshake (called once by Meta during webhook setup)
+- POST: Incoming messages (called for every user message)
 - Authentication flow management
 - Command processing
+
+Single-endpoint design (industry standard):
+  The same URL is used for both the Meta verification handshake (GET)
+  and live message delivery (POST). Configure the one URL in Meta's
+  Developer Console → WhatsApp → Configuration → Webhook.
 
 Request Lifecycle:
 Incoming WhatsApp message → Webhook handler → Auth check → 
@@ -19,7 +24,6 @@ from typing import Any
 
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_http_methods
 from rest_framework import status
 
 from im_wrapper_poc.providers.whatsapp import whatsapp_provider
@@ -29,98 +33,84 @@ from im_wrapper_poc.audit import audit_logger
 logger = logging.getLogger(__name__)
 
 
-@require_http_methods(["GET"])
-def whatsapp_webhook_verify(request) -> HttpResponse:
-    """
-    Handle WhatsApp webhook verification (GET request).
-
-    WhatsApp sends a GET request with challenge during webhook setup.
-    We need to verify the token and return the challenge.
-
-    Query params:
-    - hub.mode: Should be "subscribe"
-    - hub.verify_token: Should match our verify token
-    - hub.challenge: Challenge string to return
-    """
-    try:
-        mode = request.GET.get("hub.mode")
-        token = request.GET.get("hub.verify_token")
-        challenge = request.GET.get("hub.challenge")
-
-        # Verify subscription request
-        if mode == "subscribe" and token == whatsapp_provider.webhook_verify_token:
-            logger.info("WhatsApp webhook verified successfully")
-            return HttpResponse(challenge, status=status.HTTP_200_OK)
-
-        logger.warning(
-            "WhatsApp webhook verification failed: mode=%s, token_valid=%s",
-            mode,
-            token == whatsapp_provider.webhook_verify_token,
-        )
-        return HttpResponse("Verification failed", status=status.HTTP_403_FORBIDDEN)
-
-    except Exception as e:
-        logger.error("Error verifying WhatsApp webhook: %s", e)
-        return HttpResponse("Error", status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
 @csrf_exempt
-@require_http_methods(["POST"])
-def whatsapp_webhook_receive(request) -> HttpResponse:
+def whatsapp_webhook(request) -> HttpResponse:
     """
-    Handle incoming WhatsApp messages (POST request).
+    Unified WhatsApp webhook handler.
 
-    Processes the webhook payload, handles authentication,
-    and responds to user queries.
+    GET  — Handles Meta's one-time verification handshake during webhook setup.
+           Meta sends hub.mode, hub.verify_token, and hub.challenge.
+           We respond with the challenge to confirm ownership of the URL.
+
+    POST — Handles all live incoming messages and status updates from Meta.
+           Processes the payload, manages auth, and sends replies.
     """
-    try:
-        # Parse payload
-        payload = json.loads(request.body)
-        logger.debug("Received WhatsApp webhook: %s", payload)
+    if request.method == "GET":
+        try:
+            mode = request.GET.get("hub.mode")
+            token = request.GET.get("hub.verify_token")
+            challenge = request.GET.get("hub.challenge")
 
-        # Process the message
-        result = whatsapp_provider.receive_message(payload)
+            if mode == "subscribe" and token == whatsapp_provider.webhook_verify_token:
+                logger.info("WhatsApp webhook verified successfully")
+                return HttpResponse(challenge, status=status.HTTP_200_OK)
 
-        if not result.get("valid"):
-            logger.warning("Invalid message received: %s", result.get("message"))
+            logger.warning(
+                "WhatsApp webhook verification failed: mode=%s, token_valid=%s",
+                mode,
+                token == whatsapp_provider.webhook_verify_token,
+            )
+            return HttpResponse("Verification failed", status=status.HTTP_403_FORBIDDEN)
+
+        except Exception as e:
+            logger.error("Error verifying WhatsApp webhook: %s", e)
+            return HttpResponse("Error", status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    elif request.method == "POST":
+        try:
+            payload = json.loads(request.body)
+            logger.debug("Received WhatsApp webhook: %s", payload)
+
+            result = whatsapp_provider.receive_message(payload)
+
+            if not result.get("valid"):
+                logger.warning("Invalid message received: %s", result.get("message"))
+                return HttpResponse("OK", status=status.HTTP_200_OK)
+
+            phone_number = result["sender_id"]
+            message_text = result["message_text"]
+            message_type = result["message_type"]
+
+            response = process_message(phone_number, message_text, message_type)
+
+            if isinstance(response, dict):
+                whatsapp_provider.send_message(
+                    phone_number,
+                    response,
+                    message_type="interactive",
+                )
+            else:
+                whatsapp_provider.send_message(
+                    phone_number,
+                    str(response),
+                    message_type="text",
+                )
+
             return HttpResponse("OK", status=status.HTTP_200_OK)
 
-        phone_number = result["sender_id"]
-        message_text = result["message_text"]
-        message_type = result["message_type"]
+        except json.JSONDecodeError as e:
+            logger.error("Invalid JSON in webhook payload: %s", e)
+            return HttpResponse("Invalid JSON", status=status.HTTP_400_BAD_REQUEST)
 
-        # Process the message and get response
-        response = process_message(phone_number, message_text, message_type)
-
-        # Send response back to user
-        if isinstance(response, dict):
-            # Interactive message
-            whatsapp_provider.send_message(
-                phone_number,
-                response,
-                message_type="interactive",
+        except Exception as e:
+            logger.error("Error processing WhatsApp webhook: %s", e, exc_info=True)
+            audit_logger.log_error(
+                error_type="WEBHOOK_PROCESSING_ERROR",
+                error_message=str(e),
             )
-        else:
-            # Text message
-            whatsapp_provider.send_message(
-                phone_number,
-                str(response),
-                message_type="text",
-            )
+            return HttpResponse("Error", status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        return HttpResponse("OK", status=status.HTTP_200_OK)
-
-    except json.JSONDecodeError as e:
-        logger.error("Invalid JSON in webhook payload: %s", e)
-        return HttpResponse("Invalid JSON", status=status.HTTP_400_BAD_REQUEST)
-
-    except Exception as e:
-        logger.error("Error processing WhatsApp webhook: %s", e, exc_info=True)
-        audit_logger.log_error(
-            error_type="WEBHOOK_PROCESSING_ERROR",
-            error_message=str(e),
-        )
-        return HttpResponse("Error", status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    return HttpResponse("Method Not Allowed", status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
 
 def process_message(
