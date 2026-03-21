@@ -13,7 +13,7 @@ from typing import Any, Optional
 from django.core.cache import cache
 from django.db.models import Q
 
-from care.emr.models.patient import Patient, PatientUser
+from care.emr.models.patient import Patient, PatientIdentifier, PatientUser
 from care.users.models import User
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,13 @@ class AuthManager:
         attempts_key = self._get_attempts_key(phone_number)
         cache.delete(attempts_key)
 
+    def _get_facility_id_for_patient(self, patient) -> str | None:
+        """Resolve the facility ID for a patient via their most recent identifier."""
+        identifier = PatientIdentifier.objects.filter(
+            patient=patient, facility__isnull=False
+        ).select_related("facility").first()
+        return str(identifier.facility.external_id) if identifier else None
+
     def lookup_by_phone(self, phone_number: str) -> dict[str, Any] | None:
         """
         Look up a user or patient by phone number.
@@ -155,9 +162,11 @@ class AuthManager:
                 phone_number=normalized_phone,
                 deleted=False
             )
+            facility_id = self._get_facility_id_for_patient(patient)
             return {
                 "type": "patient",
                 "user_id": str(patient.external_id),
+                "facility_id": facility_id,
                 "name": patient.name,
                 "date_of_birth": patient.date_of_birth,
                 "phone_number": patient.phone_number,
@@ -172,10 +181,12 @@ class AuthManager:
                 user__deleted=False,
                 patient__deleted=False
             )
+            facility_id = self._get_facility_id_for_patient(patient_user.patient)
             return {
                 "type": "patient_user",
                 "user_id": str(patient_user.user.external_id),
                 "patient_id": str(patient_user.patient.external_id),
+                "facility_id": facility_id,
                 "name": patient_user.patient.name,
                 "date_of_birth": patient_user.patient.date_of_birth,
                 "phone_number": patient_user.user.phone_number,
@@ -186,17 +197,10 @@ class AuthManager:
         return None
 
     def _normalize_phone(self, phone_number: str) -> str:
-        """Normalize phone number format."""
-        # Remove spaces, dashes, and other formatting
+        """Normalize phone number to E.164 format."""
         cleaned = "".join(c for c in phone_number if c.isdigit() or c == "+")
-
-        # Ensure + prefix for international format
         if not cleaned.startswith("+"):
-            # Assume Indian number if no country code
-            if cleaned.startswith("0"):
-                cleaned = cleaned[1:]  # Remove leading 0
-            cleaned = "+91" + cleaned
-
+            cleaned = "+" + cleaned
         return cleaned
 
     def verify_dob(self, user_info: dict, provided_dob: str) -> bool:
@@ -237,6 +241,22 @@ class AuthManager:
 
         return None
 
+    def _locked_out_response(self) -> dict[str, Any]:
+        """Return a standard locked-out response dict."""
+        return {
+            "success": False,
+            "user_id": None,
+            "user_type": None,
+            "user_info": None,
+            "message": (
+                f"Too many failed attempts. Please try again after "
+                f"{self.lockout_duration} minutes."
+            ),
+            "requires_dob": False,
+            "attempts_remaining": 0,
+            "locked_out": True,
+        }
+
     def authenticate(self, phone_number: str, date_of_birth: Optional[str] = None) -> dict[str, Any]:
         """
         Authenticate a user by phone number and optional DOB.
@@ -259,19 +279,7 @@ class AuthManager:
 
         # Check if locked out
         if self.is_locked_out(normalized_phone):
-            return {
-                "success": False,
-                "user_id": None,
-                "user_type": None,
-                "user_info": None,
-                "message": (
-                    f"Too many failed attempts. Please try again after "
-                    f"{self.lockout_duration} minutes."
-                ),
-                "requires_dob": False,
-                "attempts_remaining": 0,
-                "locked_out": True,
-            }
+            return self._locked_out_response()
 
         # Look up user by phone
         user_info = self.lookup_by_phone(normalized_phone)
@@ -313,19 +321,7 @@ class AuthManager:
                 remaining = max(0, self.max_attempts - attempts)
 
                 if self.is_locked_out(normalized_phone):
-                    return {
-                        "success": False,
-                        "user_id": None,
-                        "user_type": None,
-                        "user_info": None,
-                        "message": (
-                            f"Too many failed attempts. Please try again after "
-                            f"{self.lockout_duration} minutes."
-                        ),
-                        "requires_dob": False,
-                        "attempts_remaining": 0,
-                        "locked_out": True,
-                    }
+                    return self._locked_out_response()
 
                 return {
                     "success": False,
@@ -361,28 +357,32 @@ class AuthManager:
         session_key = self._get_session_key(phone_number)
         session_data = {
             "user_id": user_info.get("user_id"),
+            "patient_id": user_info.get("patient_id"),
             "user_type": user_info.get("type"),
             "authenticated_at": datetime.now().isoformat(),
             "phone_number": phone_number,
         }
-        # Session valid for 30 minutes
-        cache.set(session_key, session_data, timeout=1800)
+        # Session valid for 2 hours
+        cache.set(session_key, session_data, timeout=7200)
 
     def is_authenticated(self, phone_number: str) -> bool:
         """Check if a phone number has an active authenticated session."""
-        session_key = self._get_session_key(phone_number)
+        normalized_phone = self._normalize_phone(phone_number)
+        session_key = self._get_session_key(normalized_phone)
         return cache.get(session_key) is not None
 
     def get_session(self, phone_number: str) -> Optional[dict]:
         """Get session data for an authenticated user."""
-        session_key = self._get_session_key(phone_number)
+        normalized_phone = self._normalize_phone(phone_number)
+        session_key = self._get_session_key(normalized_phone)
         return cache.get(session_key)
 
     def logout(self, phone_number: str):
         """End an authenticated session."""
-        session_key = self._get_session_key(phone_number)
+        normalized_phone = self._normalize_phone(phone_number)
+        session_key = self._get_session_key(normalized_phone)
         cache.delete(session_key)
-        self.reset_attempts(phone_number)
+        self.reset_attempts(normalized_phone)
 
 
 # Singleton instance

@@ -31,7 +31,7 @@ PII_SENSITIVE_FIELDS = {
 
 # Fields allowed for each data type
 ALLOWED_FIELDS = {
-    "patient_records": {
+    "records": {
         "name",
         "gender",
         "age",
@@ -45,38 +45,26 @@ ALLOWED_FIELDS = {
     },
     "medications": {
         "medication",
-        "dosage",
-        "frequency",
-        "duration",
-        "prescribed_by",
-        "prescribed_date",
+        "requested_product",
+        "dosage_instruction",
+        "authored_on",
         "status",
-        "notes",
-    },
-    "procedures": {
-        "procedure_name",
-        "procedure_code",
-        "performed_date",
-        "performed_by",
-        "facility",
-        "status",
-        "outcome",
-        "notes",
+        "note",
+        "requester",
+        "intent",
+        "category",
+        "patient",
+        "patient_id",
     },
     "encounters": {
-        "encounter_type",
-        "period_start",
-        "period_end",
+        "encounter_class",
+        "period",
         "status",
         "facility",
-        "diagnosis",
-    },
-    "observations": {
-        "observation_type",
-        "value",
-        "unit",
-        "effective_date",
-        "status",
+        "hospitalization",
+        "priority",
+        "patient",      # Added
+        "patient_id",   # Added
     },
 }
 
@@ -193,14 +181,6 @@ class PIISanitizer:
         """Sanitize medications data."""
         return self.sanitize(medications, "medications", requesting_user_id)
 
-    def sanitize_procedures(
-        self,
-        procedures: list[dict],
-        requesting_user_id: str
-    ) -> list[dict]:
-        """Sanitize procedures data."""
-        return self.sanitize(procedures, "procedures", requesting_user_id)
-
     def sanitize_encounters(
         self,
         encounters: list[dict],
@@ -208,14 +188,6 @@ class PIISanitizer:
     ) -> list[dict]:
         """Sanitize encounters data."""
         return self.sanitize(encounters, "encounters", requesting_user_id)
-
-    def sanitize_observations(
-        self,
-        observations: list[dict],
-        requesting_user_id: str
-    ) -> list[dict]:
-        """Sanitize observations/lab results data."""
-        return self.sanitize(observations, "observations", requesting_user_id)
 
     def validate_no_cross_patient_data(
         self,

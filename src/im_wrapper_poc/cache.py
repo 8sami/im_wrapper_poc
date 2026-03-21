@@ -11,21 +11,20 @@ from typing import Any
 
 from django.core.cache import cache
 from django.conf import settings
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
 # Cache key templates
-CACHE_KEY_TEMPLATE = "im_wrapper:data:{user_id}:{query_type}"
-CACHE_METADATA_KEY_TEMPLATE = "im_wrapper:meta:{user_id}:{query_type}"
+CACHE_KEY_TEMPLATE = "im_wrapper:data:{user_id}:{patient_id}:{query_type}"
+CACHE_METADATA_KEY_TEMPLATE = "im_wrapper:meta:{user_id}:{patient_id}:{query_type}"
 
 # Default TTL values (in seconds) for different data types
 DEFAULT_TTLS = {
-    "records": 600,        # 10 minutes
-    "medications": 300,    # 5 minutes
-    "procedures": 600,   # 10 minutes
-    "encounters": 300,     # 5 minutes
-    "observations": 300,   # 5 minutes
-    "default": 300,        # 5 minutes default
+    "records": 60,         # 1 minute
+    "medications": 30,     # 30 seconds
+    "encounters": 30,      # 30 seconds
+    "default": 30,         # 30 seconds default
 }
 
 
@@ -46,13 +45,15 @@ class CacheManager:
         """
         self.ttls = ttls or DEFAULT_TTLS.copy()
 
-    def _get_cache_key(self, user_id: str, query_type: str) -> str:
+    def _get_cache_key(self, user_id: str, query_type: str, patient_id: str | None = None) -> str:
         """Generate cache key for data."""
-        return CACHE_KEY_TEMPLATE.format(user_id=user_id, query_type=query_type)
+        pid = patient_id or "primary"
+        return CACHE_KEY_TEMPLATE.format(user_id=user_id, query_type=query_type, patient_id=pid)
 
-    def _get_metadata_key(self, user_id: str, query_type: str) -> str:
+    def _get_metadata_key(self, user_id: str, query_type: str, patient_id: str | None = None) -> str:
         """Generate cache key for metadata."""
-        return CACHE_METADATA_KEY_TEMPLATE.format(user_id=user_id, query_type=query_type)
+        pid = patient_id or "primary"
+        return CACHE_METADATA_KEY_TEMPLATE.format(user_id=user_id, query_type=query_type, patient_id=pid)
 
     def get_ttl(self, query_type: str) -> int:
         """Get TTL for a specific query type."""
@@ -62,19 +63,17 @@ class CacheManager:
         """Set custom TTL for a query type."""
         self.ttls[query_type] = ttl_seconds
 
-    def get(self, user_id: str, query_type: str) -> dict[str, Any] | None:
+    def get(self, user_id: str, query_type: str, patient_id: str | None = None) -> dict[str, Any] | None:
         """
         Retrieve cached data for a user and query type.
 
         Args:
             user_id: The user's unique identifier.
             query_type: Type of data (records, medications, etc.).
-
-        Returns:
-            dict | None: Cached data if valid, None otherwise.
+            patient_id: Optional patient identifier.
         """
-        cache_key = self._get_cache_key(user_id, query_type)
-        metadata_key = self._get_metadata_key(user_id, query_type)
+        cache_key = self._get_cache_key(user_id, query_type, patient_id)
+        metadata_key = self._get_metadata_key(user_id, query_type, patient_id)
 
         try:
             # Check if cache entry exists and is valid
@@ -87,8 +86,9 @@ class CacheManager:
 
             # Validate cached data structure
             if not self._validate_data(cached_data, metadata):
-                logger.warning("Cache validation failed for user %s, query %s", user_id, query_type)
-                self.delete(user_id, query_type)
+                logger.warning("Cache validation failed for user %s, query %s, patient %s", 
+                               user_id, query_type, patient_id)
+                self.delete(user_id, query_type, patient_id)
                 return None
 
             logger.debug("Cache hit for user %s, query %s", user_id, query_type)
@@ -134,7 +134,8 @@ class CacheManager:
             metadata = {
                 "user_id": user_id,
                 "query_type": query_type,
-                "cached_at": json.dumps({"__type__": "datetime", "value": str(__import__('django.utils.timezone').utils.timezone.now())}),
+                "patient_id": patient_id,
+                "cached_at": timezone.now().isoformat(),
                 "ttl": ttl_seconds,
                 "data_hash": hash(str(data)),  # Simple integrity check
             }
@@ -152,19 +153,20 @@ class CacheManager:
             logger.error("Error caching data: %s", e)
             return False
 
-    def delete(self, user_id: str, query_type: str) -> bool:
+    def delete(self, user_id: str, query_type: str, patient_id: str | None = None) -> bool:
         """
         Delete cached data for a user and query type.
 
         Args:
             user_id: The user's unique identifier.
             query_type: Type of data to delete.
+            patient_id: Optional patient identifier.
 
         Returns:
             bool: True if deletion was successful.
         """
-        cache_key = self._get_cache_key(user_id, query_type)
-        metadata_key = self._get_metadata_key(user_id, query_type)
+        cache_key = self._get_cache_key(user_id, query_type, patient_id)
+        metadata_key = self._get_metadata_key(user_id, query_type, patient_id)
 
         try:
             cache.delete(cache_key)

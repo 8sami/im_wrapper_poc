@@ -2,12 +2,12 @@
 Celery tasks for IM Wrapper Plugin.
 
 Handles async data fetching from Care APIs using the service account token.
-Fetches patient records, medications, procedures via existing Care APIs.
+Fetches patient records, medications, and encounters via existing Care APIs.
 
 Features:
 - Async data fetching to avoid blocking webhook responses
-- Redis caching integration
-- PII sanitization before caching
+- Live data fetching (caching disabled for POC)
+- PII sanitization 
 - Audit logging
 """
 
@@ -16,21 +16,18 @@ from typing import Any
 
 import requests
 from celery import shared_task
-from django.conf import settings
 
-from im_wrapper_poc.cache import cache_manager
 from im_wrapper_poc.sanitizer import sanitizer
 from im_wrapper_poc.audit import audit_logger
 
 logger = logging.getLogger(__name__)
 
 # API endpoints (relative to base URL)
+# API endpoints are reconstructed dynamically in fetch_data_task based on the patient ID
 API_ENDPOINTS = {
-    "records": "/api/v1/patient/",
-    "medications": "/api/v1/medication_request/",
-    "procedures": "/api/v1/procedure/",
-    "encounters": "/api/v1/encounter/",
-    "observations": "/api/v1/observation/",
+    "records": "patient/",
+    "medications": "medication/request/",
+    "encounters": "encounter/",
 }
 
 
@@ -74,7 +71,7 @@ def fetch_data_task(
 
     Args:
         user_id: The ID of the user making the request.
-        query_type: Type of data to fetch (records, medications, procedures).
+        query_type: Type of data to fetch (records, medications, encounters).
         patient_id: Optional patient ID filter.
         params: Additional query parameters for the API.
 
@@ -82,24 +79,9 @@ def fetch_data_task(
         dict: Fetched data with metadata.
     """
     try:
-        # Check cache first
-        cached = cache_manager.get(user_id, query_type)
-        if cached:
-            audit_logger.log_data_fetch(
-                user_id=user_id,
-                query_type=query_type,
-                patient_id=patient_id,
-                data_count=len(cached.get("data", [])) if isinstance(cached.get("data"), list) else 1,
-                cached=True,
-            )
-            return {
-                "success": True,
-                "data": cached["data"],
-                "source": "cache",
-                "cached_at": cached.get("cached_at"),
-            }
+        # Caching disabled for POC as requested to ensure fresh data
+        # Data is now always fetched directly from the API.
 
-        # Get API endpoint
         endpoint = API_ENDPOINTS.get(query_type)
         if not endpoint:
             error_msg = f"Unknown query type: {query_type}"
@@ -108,11 +90,19 @@ def fetch_data_task(
 
         # Prepare request
         base_url = get_care_base_url().rstrip("/")
-        url = f"{base_url}{endpoint}"
-
         request_params = params or {}
-        if patient_id:
-            request_params["patient"] = patient_id
+
+        # Format the endpoint URLs correctly based on query_type routing in Care
+        if query_type == "records" and patient_id:
+            url = f"{base_url}/api/v1/patient/{patient_id}/"
+        elif query_type == "medications" and patient_id:
+            # These are nested under patient_nested_router
+            url = f"{base_url}/api/v1/patient/{patient_id}/{endpoint}"
+        else:
+            # These are top-level routers (encounters)
+            url = f"{base_url}/api/v1/{endpoint}"
+            if patient_id:
+                request_params["patient"] = patient_id
 
         headers = get_service_account_headers()
 
@@ -130,7 +120,10 @@ def fetch_data_task(
 
         # Handle paginated responses
         if isinstance(data, dict) and "results" in data:
-            data = data["results"]
+            data = data.get("results", [])
+        
+        raw_count = len(data) if isinstance(data, list) else 1
+        logger.info("Fetched %d raw items for %s", raw_count, query_type)
 
         # PII Sanitization before caching
         sanitized_data = sanitizer.sanitize(
@@ -138,6 +131,9 @@ def fetch_data_task(
             query_type,
             user_id,
         )
+        
+        sanitized_count = len(sanitized_data) if isinstance(sanitized_data, list) else 1
+        logger.info("Sanitized %d items for %s", sanitized_count, query_type)
 
         # Validate no cross-patient data (if patient_id provided)
         if patient_id and isinstance(sanitized_data, (dict, list)):
@@ -161,8 +157,7 @@ def fetch_data_task(
         )
         sanitizer.reset_stats()
 
-        # Cache the sanitized data
-        cache_manager.set(user_id, query_type, sanitized_data)
+        # Caching disabled for POC
 
         # Audit log the fetch
         data_count = len(sanitized_data) if isinstance(sanitized_data, list) else 1

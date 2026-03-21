@@ -5,20 +5,29 @@ Implements the BaseIMProvider interface for WhatsApp Business Platform.
 Supports interactive menus (buttons/lists) and command-based fallback.
 """
 
+import datetime
 import json
 import logging
 from typing import Any
 
 import requests
-from django.conf import settings
 
 from im_wrapper_poc.base import BaseIMProvider
 from im_wrapper_poc.auth import auth_manager
-from im_wrapper_poc.cache import cache_manager
 from im_wrapper_poc.tasks import fetch_data_task
 from im_wrapper_poc.audit import audit_logger
 
 logger = logging.getLogger(__name__)
+
+# FHIR encounter class code → human-readable label mapping
+ENCOUNTER_CLASS_MAP = {
+    "imp": "Inpatient",
+    "amb": "Ambulatory / Outpatient",
+    "obsenc": "Observation",
+    "emer": "Emergency",
+    "vr": "Virtual",
+    "hh": "Home Health",
+}
 
 
 def get_config() -> dict[str, Any]:
@@ -157,6 +166,8 @@ class WhatsAppProvider(BaseIMProvider):
             # Get message data
             messages = value.get("messages", [])
             if not messages:
+                if "statuses" in value:
+                    return {"valid": False, "message": "Delivery status update received (ignored)", "is_status": True}
                 return {"valid": False, "message": "No messages in payload"}
 
             message = messages[0]
@@ -210,7 +221,7 @@ class WhatsAppProvider(BaseIMProvider):
 
         Args:
             data: The raw data to format.
-            response_type: Type of response ('records', 'medications', 'procedures', etc.).
+            response_type: Type of response ('records', 'medications', 'encounters', etc.).
 
         Returns:
             str | dict: Formatted message (text or interactive).
@@ -218,9 +229,7 @@ class WhatsAppProvider(BaseIMProvider):
         formatters = {
             "records": self._format_records,
             "medications": self._format_medications,
-            "procedures": self._format_procedures,
             "encounters": self._format_encounters,
-            "observations": self._format_observations,
             "menu": self._format_main_menu,
             "auth_prompt": self._format_auth_prompt,
             "help": self._format_help,
@@ -238,10 +247,27 @@ class WhatsAppProvider(BaseIMProvider):
             return "No records found."
 
         lines = ["*Your Health Records*", ""]
-        lines.append(f"*Name:* {data.get('name', 'N/A')}")
-        lines.append(f"*Gender:* {data.get('gender', 'N/A')}")
-        lines.append(f"*Blood Group:* {data.get('blood_group', 'N/A')}")
-        lines.append(f"*Age:* {data.get('age', 'N/A')}")
+        lines.append(f"*Name:* {data.get('name') or 'N/A'}")
+        lines.append(f"*Gender:* {str(data.get('gender') or 'N/A').capitalize()}")
+        lines.append(f"*Blood Group:* {str(data.get('blood_group') or 'N/A').replace('_', ' ')}")
+        
+        # Calculate age if not provided
+        age = data.get('age')
+        if not age:
+            if data.get("date_of_birth"):
+                # Exact calculation from date string "YYYY-MM-DD"
+                try:
+                    import datetime
+                    dob_parts = data["date_of_birth"].split("-")
+                    year, month, day = int(dob_parts[0]), int(dob_parts[1]), int(dob_parts[2][:2])
+                    today = datetime.date.today()
+                    age = today.year - year - ((today.month, today.day) < (month, day))
+                except (ValueError, IndexError):
+                    pass
+            elif data.get("year_of_birth"):
+                age = datetime.date.today().year - int(data["year_of_birth"])
+                
+        lines.append(f"*Age:* {age if age is not None else 'N/A'}")
 
         if data.get('phone_number'):
             lines.append(f"*Phone:* {data.get('phone_number')}")
@@ -256,39 +282,66 @@ class WhatsAppProvider(BaseIMProvider):
         lines = ["*Your Current Medications*", ""]
 
         for i, med in enumerate(data[:5], 1):  # Limit to 5 medications
-            lines.append(f"*{i}. {med.get('medication', 'Unknown Medication')}*")
-            if med.get('dosage'):
-                lines.append(f"   Dosage: {med.get('dosage')}")
-            if med.get('frequency'):
-                lines.append(f"   Frequency: {med.get('frequency')}")
+            med_name = "Unknown Medication"
+            
+            req_prod = med.get('requested_product')
+            if req_prod and isinstance(req_prod, dict) and req_prod.get('name'):
+                med_name = req_prod.get('name')
+            else:
+                med_dict = med.get('medication', {})
+                if isinstance(med_dict, dict) and med_dict.get('display'):
+                    med_name = med_dict.get('display')
+                elif med_dict and not isinstance(med_dict, dict):
+                    med_name = str(med_dict)
+                    
+            lines.append(f"*{i}. {med_name}*")
+            
+            # Extract nested dosage text securely
+            dosage_list = med.get('dosage_instruction', [])
+            if dosage_list and isinstance(dosage_list, list) and isinstance(dosage_list[0], dict):
+                instr = dosage_list[0]
+                dosage_text = instr.get('text')
+                if dosage_text:
+                    lines.append(f"   Dosage: {dosage_text}")
+                
+                # Extract frequency/period if available
+                timing = instr.get('timing', {})
+                if timing and isinstance(timing, dict):
+                    repeat = timing.get('repeat', {})
+                    if repeat and isinstance(repeat, dict):
+                        freq = repeat.get('frequency')
+                        period = repeat.get('period')
+                        unit = repeat.get('period_unit')
+                        if freq is not None and period is not None:
+                            lines.append(f"   Frequency: {freq} times every {period} {unit or 'unit'}")
+                
+                # Extract numeric dose if available
+                dose_and_rate = instr.get('dose_and_rate')
+                if dose_and_rate and isinstance(dose_and_rate, dict):
+                    dq = dose_and_rate.get('dose_quantity')
+                    if dq and isinstance(dq, dict):
+                        val = dq.get('value')
+                        unit_obj = dq.get('unit', {})
+                        unit_str = ""
+                        if isinstance(unit_obj, dict):
+                            unit_str = unit_obj.get('display') or unit_obj.get('code') or ""
+                        
+                        if val is not None:
+                            lines.append(f"   Dose: {val} {unit_str}")
+                    
             if med.get('status'):
-                lines.append(f"   Status: {med.get('status')}")
+                lines.append(f"   Status: {str(med.get('status')).capitalize()}")
+                
+            if med.get('authored_on'):
+                try:
+                    date_str = str(med.get('authored_on')).split('T')[0]
+                    lines.append(f"   Prescribed: {date_str}")
+                except Exception:
+                    pass
             lines.append("")
 
         if len(data) > 5:
             lines.append(f"... and {len(data) - 5} more medications")
-
-        return "\n".join(lines)
-
-    def _format_procedures(self, data: list) -> str:
-        """Format procedures list."""
-        if not data:
-            return "No procedures found."
-
-        lines = ["*Your Procedures*", ""]
-
-        for i, proc in enumerate(data[:5], 1):
-            lines.append(f"*{i}. {proc.get('procedure_name', 'Unknown Procedure')}*")
-            if proc.get('performed_date'):
-                lines.append(f"   Date: {proc.get('performed_date')}")
-            if proc.get('facility'):
-                lines.append(f"   Facility: {proc.get('facility')}")
-            if proc.get('status'):
-                lines.append(f"   Status: {proc.get('status')}")
-            lines.append("")
-
-        if len(data) > 5:
-            lines.append(f"... and {len(data) - 5} more procedures")
 
         return "\n".join(lines)
 
@@ -300,30 +353,23 @@ class WhatsAppProvider(BaseIMProvider):
         lines = ["*Your Recent Visits*", ""]
 
         for i, enc in enumerate(data[:5], 1):
-            lines.append(f"*{i}. Visit: {enc.get('encounter_type', 'N/A')}*")
-            if enc.get('period_start'):
-                lines.append(f"   Date: {enc.get('period_start')}")
-            if enc.get('facility'):
-                lines.append(f"   Facility: {enc.get('facility')}")
+            raw_class = enc.get('encounter_class', 'unknown').lower()
+            encounter_class = ENCOUNTER_CLASS_MAP.get(raw_class, raw_class)
+            lines.append(f"*{i}. Visit: {str(encounter_class).title()}*")
+            
+            period = enc.get('period', {})
+            if period and isinstance(period, dict):
+                start = period.get('start')
+                if start:
+                    date_str = str(start).split('T')[0]
+                    lines.append(f"   Date: {date_str}")
+                    
+            facility = enc.get('facility', {})
+            if facility and isinstance(facility, dict):
+                lines.append(f"   Facility: {facility.get('name', 'Unknown Facility')}")
+                
             if enc.get('status'):
-                lines.append(f"   Status: {enc.get('status')}")
-            lines.append("")
-
-        return "\n".join(lines)
-
-    def _format_observations(self, data: list) -> str:
-        """Format observations/lab results."""
-        if not data:
-            return "No results found."
-
-        lines = ["*Your Lab Results*", ""]
-
-        for i, obs in enumerate(data[:5], 1):
-            lines.append(f"*{i}. {obs.get('observation_type', 'Unknown')}*")
-            if obs.get('value'):
-                lines.append(f"   Value: {obs.get('value')} {obs.get('unit', '')}")
-            if obs.get('effective_date'):
-                lines.append(f"   Date: {obs.get('effective_date')}")
+                lines.append(f"   Status: {str(enc.get('status')).capitalize()}")
             lines.append("")
 
         return "\n".join(lines)
@@ -350,7 +396,6 @@ class WhatsAppProvider(BaseIMProvider):
                         "rows": [
                             {"id": "records", "title": "My Records", "description": "View your basic health information"},
                             {"id": "medications", "title": "Medications", "description": "View your current medications"},
-                            {"id": "procedures", "title": "Procedures", "description": "View your medical procedures"},
                         ],
                     },
                     {
@@ -380,7 +425,6 @@ class WhatsAppProvider(BaseIMProvider):
             "*Available Commands:*\n"
             "/records - View your health records\n"
             "/medications - View your medications\n"
-            "/procedures - View your procedures\n"
             "/visits - View your recent visits\n"
             "/help - Show this help message\n"
             "/logout - End your session\n\n"
@@ -388,45 +432,29 @@ class WhatsAppProvider(BaseIMProvider):
             "You can also use the interactive menu by tapping the buttons.\n\n"
             "*Security:*\n"
             "Your data is secure and only visible to you. "
-            "Your session expires after 30 minutes of inactivity."
+            "Your session expires after 2 hours of inactivity."
         )
 
     def _format_generic(self, data: Any) -> str:
         """Format generic data as JSON."""
         return json.dumps(data, indent=2, default=str)[:1000]  # Limit length
 
-    def fetch_data(
-        self,
-        user_id: str,
-        query_type: str,
-        **kwargs
-    ) -> dict:
+
+    def fetch_data(self, user_id: str, query_type: str, **kwargs) -> dict:
         """
-        Fetch data from Care APIs asynchronously.
-
-        Args:
-            user_id: The authenticated user's ID.
-            query_type: Type of data to fetch.
-            **kwargs: Additional query parameters.
-
-        Returns:
-            dict: Async task result or cached data.
+        Fetch data from Care APIs asynchronously via Celery.
+        
+        This method satisfies the BaseIMProvider interface.
         """
-        # Check cache first
-        cached = cache_manager.get(user_id, query_type)
-        if cached:
-            return {"success": True, "data": cached["data"], "source": "cache"}
-
-        # Trigger async fetch
         patient_id = kwargs.get("patient_id")
-        task = fetch_data_task.delay(user_id, query_type, patient_id, kwargs.get("params"))
+        params = kwargs.get("params")
+        return fetch_data_task.delay(
+            user_id=user_id,
+            query_type=query_type,
+            patient_id=patient_id,
+            params=params
+        ).get(timeout=10)
 
-        return {
-            "success": True,
-            "async": True,
-            "task_id": task.id,
-            "message": "Your request is being processed. You'll receive the results shortly.",
-        }
 
     def authenticate_user(
         self,
@@ -461,8 +489,8 @@ class WhatsAppProvider(BaseIMProvider):
             elif result.get("locked_out"):
                 audit_logger.log_account_locked(
                     phone_number=phone_number,
-                    lockout_duration=15,
-                    failed_attempts=3,
+                    lockout_duration=auth_manager.lockout_duration,
+                    failed_attempts=auth_manager.max_attempts,
                 )
             else:
                 audit_logger.log_authentication_failure(
@@ -519,6 +547,7 @@ class WhatsAppProvider(BaseIMProvider):
         command: str,
         user_id: str | None = None,
         patient_id: str | None = None,
+        facility_id: str | None = None,
     ) -> str | dict:
         """
         Process a user command.
@@ -528,6 +557,7 @@ class WhatsAppProvider(BaseIMProvider):
             command: The command to process.
             user_id: Optional authenticated user ID.
             patient_id: Optional patient ID.
+            facility_id: Optional facility ID of the patient.
 
         Returns:
             str | dict: Response message.
@@ -535,10 +565,9 @@ class WhatsAppProvider(BaseIMProvider):
         commands = {
             "records": lambda: self._get_records_response(user_id, patient_id),
             "medications": lambda: self._get_medications_response(user_id, patient_id),
-            "procedures": lambda: self._get_procedures_response(user_id, patient_id),
             "visits": lambda: self._get_encounters_response(user_id, patient_id),
-            "help": lambda: self.format_response({}, "help"),
-            "menu": lambda: self.format_response({}, "menu"),
+            "help": lambda: self.format_response({"facility_id": facility_id}, "help"),
+            "menu": lambda: self.format_response({"facility_id": facility_id}, "menu"),
             "logout": lambda: self._handle_logout(phone_number),
         }
 
@@ -548,74 +577,37 @@ class WhatsAppProvider(BaseIMProvider):
 
         return "Unknown command. Type /help for available commands or use the menu."
 
-    def _get_records_response(self, user_id: str | None, patient_id: str | None) -> str:
-        """Get formatted records response."""
+    def _get_data_response(
+        self, 
+        user_id: str | None, 
+        patient_id: str | None, 
+        query_type: str, 
+        error_label: str
+    ) -> str:
+        """Generic helper to fetch and format data."""
         if not user_id:
             return "Please authenticate first."
 
         # For patient users, use their patient_id
         target_patient_id = patient_id or user_id
 
-        result = fetch_data_task.delay(
-            user_id=user_id,
-            query_type="records",
-            patient_id=target_patient_id,
-        ).get(timeout=10)  # Wait for result (sync for immediate response)
+        result = self.fetch_data(user_id, query_type, patient_id=target_patient_id)
 
         if result.get("success"):
-            return self.format_response(result.get("data"), "records")
-        return f"Error: {result.get('error', 'Failed to fetch records')}"
+            return self.format_response(result.get("data"), query_type)
+        return f"Error: {result.get('error', f'Failed to fetch {error_label}')}"
+
+    def _get_records_response(self, user_id: str | None, patient_id: str | None) -> str:
+        """Get formatted records response."""
+        return self._get_data_response(user_id, patient_id, "records", "records")
 
     def _get_medications_response(self, user_id: str | None, patient_id: str | None) -> str:
         """Get formatted medications response."""
-        if not user_id:
-            return "Please authenticate first."
-
-        target_patient_id = patient_id or user_id
-
-        result = fetch_data_task.delay(
-            user_id=user_id,
-            query_type="medications",
-            patient_id=target_patient_id,
-        ).get(timeout=10)
-
-        if result.get("success"):
-            return self.format_response(result.get("data"), "medications")
-        return f"Error: {result.get('error', 'Failed to fetch medications')}"
-
-    def _get_procedures_response(self, user_id: str | None, patient_id: str | None) -> str:
-        """Get formatted procedures response."""
-        if not user_id:
-            return "Please authenticate first."
-
-        target_patient_id = patient_id or user_id
-
-        result = fetch_data_task.delay(
-            user_id=user_id,
-            query_type="procedures",
-            patient_id=target_patient_id,
-        ).get(timeout=10)
-
-        if result.get("success"):
-            return self.format_response(result.get("data"), "procedures")
-        return f"Error: {result.get('error', 'Failed to fetch procedures')}"
+        return self._get_data_response(user_id, patient_id, "medications", "medications")
 
     def _get_encounters_response(self, user_id: str | None, patient_id: str | None) -> str:
         """Get formatted encounters/visits response."""
-        if not user_id:
-            return "Please authenticate first."
-
-        target_patient_id = patient_id or user_id
-
-        result = fetch_data_task.delay(
-            user_id=user_id,
-            query_type="encounters",
-            patient_id=target_patient_id,
-        ).get(timeout=10)
-
-        if result.get("success"):
-            return self.format_response(result.get("data"), "encounters")
-        return f"Error: {result.get('error', 'Failed to fetch visits')}"
+        return self._get_data_response(user_id, patient_id, "encounters", "visits")
 
     def _handle_logout(self, phone_number: str) -> str:
         """Handle logout command."""

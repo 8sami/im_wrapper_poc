@@ -89,14 +89,8 @@ def get_plugin_config() -> dict[str, Any]:
         "IM_WRAPPER_TTL_MEDICATIONS": int(
             os.environ.get("IM_WRAPPER_TTL_MEDICATIONS", "300")  # 5 minutes
         ),
-        "IM_WRAPPER_TTL_PROCEDURES": int(
-            os.environ.get("IM_WRAPPER_TTL_PROCEDURES", "600")  # 10 minutes
-        ),
         "IM_WRAPPER_TTL_ENCOUNTERS": int(
             os.environ.get("IM_WRAPPER_TTL_ENCOUNTERS", "300")  # 5 minutes
-        ),
-        "IM_WRAPPER_TTL_OBSERVATIONS": int(
-            os.environ.get("IM_WRAPPER_TTL_OBSERVATIONS", "300")  # 5 minutes
         ),
         "IM_WRAPPER_TTL_DEFAULT": int(
             os.environ.get("IM_WRAPPER_TTL_DEFAULT", "300")  # 5 minutes
@@ -118,9 +112,7 @@ def get_ttl_config() -> dict[str, int]:
     return {
         "records": config["IM_WRAPPER_TTL_RECORDS"],
         "medications": config["IM_WRAPPER_TTL_MEDICATIONS"],
-        "procedures": config["IM_WRAPPER_TTL_PROCEDURES"],
         "encounters": config["IM_WRAPPER_TTL_ENCOUNTERS"],
-        "observations": config["IM_WRAPPER_TTL_OBSERVATIONS"],
         "default": config["IM_WRAPPER_TTL_DEFAULT"],
     }
 

@@ -74,7 +74,10 @@ def whatsapp_webhook(request) -> HttpResponse:
             result = whatsapp_provider.receive_message(payload)
 
             if not result.get("valid"):
-                logger.warning("Invalid message received: %s", result.get("message"))
+                if result.get("is_status"):
+                    logger.debug("Status update ignored: %s", result.get("message"))
+                else:
+                    logger.warning("Invalid message received: %s", result.get("message"))
                 return HttpResponse("OK", status=status.HTTP_200_OK)
 
             phone_number = result["sender_id"]
@@ -142,22 +145,22 @@ def process_message(
     # User is authenticated - process commands
     user_id = session.get("user_id")
     user_type = session.get("user_type")
+    facility_id = session.get("facility_id")
 
     # Get patient_id for patient_users
     patient_id = None
     if user_type == "patient_user":
         # Get patient_id from session or fetch it
-        session_data = auth_manager.get_session(phone_number)
-        if session_data and "patient_id" in session_data:
-            patient_id = session_data["patient_id"]
+        if session and "patient_id" in session:
+            patient_id = session["patient_id"]
 
     # Handle menu/selection
     if message_type == "interactive":
         # Handle interactive menu selection
         selection = message_text.lower()
-        if selection in ["records", "medications", "procedures", "visits", "help", "logout"]:
+        if selection in ["records", "medications", "visits", "help", "logout"]:
             return whatsapp_provider.process_command(
-                phone_number, selection, user_id, patient_id
+                phone_number, selection, user_id, patient_id, facility_id
             )
         return "Invalid selection. Please use the menu or type /help."
 
@@ -165,11 +168,11 @@ def process_message(
     if message_text.startswith("/"):
         command = message_text[1:].split()[0].lower()
         return whatsapp_provider.process_command(
-            phone_number, command, user_id, patient_id
+            phone_number, command, user_id, patient_id, facility_id
         )
 
     # Default - show main menu
-    return whatsapp_provider.format_response({}, "menu")
+    return whatsapp_provider.format_response({"facility_id": facility_id}, "menu")
 
 
 def handle_authentication_flow(phone_number: str, message_text: str) -> str | dict:
@@ -194,7 +197,8 @@ def handle_authentication_flow(phone_number: str, message_text: str) -> str | di
 
         if result["success"]:
             # Authentication successful - show menu
-            return whatsapp_provider.format_response({}, "menu")
+            user_info = result.get("user_info", {})
+            return whatsapp_provider.format_response({"facility_id": user_info.get("facility_id")}, "menu")
         else:
             # Authentication failed - return error message
             return result["message"]
